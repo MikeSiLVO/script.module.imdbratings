@@ -21,6 +21,7 @@ _STORE = 'special://temp/imdbratings.db'
 _HEADERS = {'User-Agent': _ADDON_ID, 'Accept-Encoding': 'identity'}
 _CHECK_GAP = 15 * 60
 _RETRY_GAP = 6 * 3600
+_FIRST_GAPS = (10, 30, 60, 5 * 60, 10 * 60, 15 * 60)
 _STALL_TIMEOUT = 10
 _DOWNLOAD_LIMIT = 120
 _DOWNLOAD_TRIES = 5
@@ -338,7 +339,10 @@ def _reload(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]],
             on_download: Optional[Callable[[], None]]) -> bool:
     """Reload newer IMDb ratings; True on load, stop or damage raises, else failure sets retry."""
     modified = _remote_modified()
-    if not modified or not _newer(modified, _meta(conn, 'modified')):
+    if not modified:
+        _postpone(conn, _CHECK_GAP)
+        return False
+    if not _newer(modified, _meta(conn, 'modified')):
         return False
 
     stopped = _stopper(abort)
@@ -372,14 +376,20 @@ def _reload(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]],
             raise
         _log(f'download failed: {exc}', xbmc.LOGERROR)
         conn.execute('ROLLBACK TO reload')
-        gap = _RETRY_GAP
-        if _meta(conn, 'modified') is None:
-            last = _meta(conn, 'retry_gap')
-            gap = min(float(last) * 2, _RETRY_GAP) if last else _CHECK_GAP
-            conn.execute("INSERT OR REPLACE INTO meta VALUES ('retry_gap', ?)", (str(gap),))
-        conn.execute("INSERT OR REPLACE INTO meta VALUES ('retry', ?)", (str(time.time() + gap),))
+        _postpone(conn, _RETRY_GAP)
     conn.execute('RELEASE reload')
     return loaded
+
+
+def _postpone(conn: sqlite3.Connection, gap: float) -> None:
+    """Postpone the next check after a failure; short, growing waits until a first dataset loads."""
+    if _meta(conn, 'modified') is None:
+        last = float(_meta(conn, 'retry_gap') or 0)
+        gap = next((step for step in _FIRST_GAPS if step > last), _FIRST_GAPS[-1])
+        conn.execute("INSERT OR REPLACE INTO meta VALUES ('retry_gap', ?)", (str(gap),))
+        # the check gap would outlast the short wait
+        conn.execute("DELETE FROM meta WHERE key = 'checked'")
+    conn.execute("INSERT OR REPLACE INTO meta VALUES ('retry', ?)", (str(time.time() + gap),))
 
 
 def _download(modified: str, stopped: Callable[[], bool]) -> bytearray:

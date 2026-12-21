@@ -38,7 +38,8 @@ Checks are shared by every add-on using the module:
 
 - At most one check every 15 minutes. A call inside that window returns `False` without checking.
 - A download that isn't finished after about two minutes counts as failed.
-- After a failed download, checks pause for 6 hours. Until a first dataset loads, the pause starts at 15 minutes and doubles each time, up to 6 hours.
+- After a failed download, checks pause for 6 hours.
+- Until a first dataset loads, a failed check or download pauses checks for 10 seconds, then 30 seconds, 1, 5, 10 and 15 minutes. Later failures pause them for 15 minutes each.
 
 Optional arguments:
 
