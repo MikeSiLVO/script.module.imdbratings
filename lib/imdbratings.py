@@ -7,7 +7,9 @@ import sqlite3
 import threading
 import time
 from email.utils import parsedate_to_datetime
+from http.client import HTTPException
 from typing import Callable, Iterable, Iterator, Optional, Tuple
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 import xbmc
@@ -19,6 +21,9 @@ _STORE = 'special://temp/imdbratings.db'
 _HEADERS = {'User-Agent': _ADDON_ID, 'Accept-Encoding': 'identity'}
 _CHECK_GAP = 15 * 60
 _RETRY_GAP = 6 * 3600
+_STALL_TIMEOUT = 10
+_DOWNLOAD_LIMIT = 120
+_DOWNLOAD_TRIES = 5
 _STOP_CHECK_LINES = 10000
 _BUSY_TIMEOUT = 5
 _WAIT_STEP_MS = 1000
@@ -348,10 +353,10 @@ def _reload(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]],
     loaded = False
     conn.execute('SAVEPOINT reload')
     try:
+        packed = io.BytesIO(_download(modified, stopped))
         # rebuilt in place, another add-on may have the file open
         conn.execute('DELETE FROM ratings')
-        request = Request(_DATASET_URL, headers=_HEADERS)
-        with urlopen(request, timeout=30) as response, gzip.GzipFile(fileobj=response) as data:
+        with gzip.GzipFile(fileobj=packed) as data:
             lines = io.TextIOWrapper(data, encoding='utf-8', errors='replace')
             rows = _rows(lines, stopped)
             count = conn.executemany('INSERT INTO ratings VALUES (?, ?, ?)', rows).rowcount
@@ -375,6 +380,48 @@ def _reload(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]],
         conn.execute("INSERT OR REPLACE INTO meta VALUES ('retry', ?)", (str(time.time() + gap),))
     conn.execute('RELEASE reload')
     return loaded
+
+
+def _download(modified: str, stopped: Callable[[], bool]) -> bytearray:
+    """Download the dataset, resuming after a break; raises on a stop, HTTP error or giving up."""
+    data = bytearray()
+    deadline = time.monotonic() + _DOWNLOAD_LIMIT
+    tries = 0
+    while True:
+        tries += 1
+        try:
+            _fetch(data, modified, deadline, stopped)
+            return data
+        except HTTPError:
+            raise
+        except (OSError, HTTPException) as exc:
+            if tries == _DOWNLOAD_TRIES or time.monotonic() >= deadline:
+                raise
+            _log(f'download interrupted at {len(data)} bytes, resuming: {exc}', xbmc.LOGINFO)
+        _monitor.waitForAbort(1)
+        if stopped():
+            raise _Stopped()
+
+
+def _fetch(data: bytearray, modified: str, deadline: float, stopped: Callable[[], bool]) -> None:
+    """Fetch the file's rest, or all of it if it changed; raises on a stop, break or deadline."""
+    headers = dict(_HEADERS)
+    if data:
+        headers.update({'Range': f'bytes={len(data)}-', 'If-Range': modified})
+    with urlopen(Request(_DATASET_URL, headers=headers), timeout=_STALL_TIMEOUT) as response:
+        if response.status != 206:
+            # whole file: a first request, or IMDb replaced it since
+            data.clear()
+        size = len(data) + int(response.headers.get('Content-Length') or 0)
+        # read1 returns what has arrived, read would wait out a trickle past the deadline
+        while chunk := response.read1(65536):
+            data += chunk
+            if stopped():
+                raise _Stopped()
+            if time.monotonic() >= deadline:
+                raise TimeoutError(f'not finished after {_DOWNLOAD_LIMIT} seconds')
+    if len(data) < size:
+        raise ConnectionError('connection closed early')
 
 
 def _rows(lines: Iterable[str], stopped: Callable[[], bool]) -> Iterator[Tuple[int, int, int]]:
