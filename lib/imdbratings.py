@@ -20,8 +20,7 @@ _DATASET_URL = 'https://datasets.imdbws.com/title.ratings.tsv.gz'
 _STORE = 'special://temp/imdbratings.db'
 _HEADERS = {'User-Agent': _ADDON_ID, 'Accept-Encoding': 'identity'}
 _CHECK_GAP = 15 * 60
-_RETRY_GAP = 6 * 3600
-_FIRST_GAPS = (10, 30, 60, 5 * 60, 10 * 60, 15 * 60)
+_FIRST_GAPS = (10, 30, 60, 5 * 60, 10 * 60, _CHECK_GAP)
 _STALL_TIMEOUT = 10
 _DOWNLOAD_LIMIT = 120
 _DOWNLOAD_TRIES = 5
@@ -371,7 +370,7 @@ def _reload(conn: sqlite3.Connection, stopped: Callable[[], bool],
     """Reload newer IMDb ratings; True on load, stop or damage raises, else failure sets retry."""
     modified = _remote_modified()
     if not modified:
-        _postpone(conn, _CHECK_GAP)
+        _postpone(conn)
         return False
     if not _newer(modified, _meta(conn, 'modified')):
         return False
@@ -406,13 +405,14 @@ def _reload(conn: sqlite3.Connection, stopped: Callable[[], bool],
             raise
         _log(f'download failed: {exc}', xbmc.LOGERROR)
         conn.execute('ROLLBACK TO reload')
-        _postpone(conn, _RETRY_GAP)
+        _postpone(conn)
     conn.execute('RELEASE reload')
     return loaded
 
 
-def _postpone(conn: sqlite3.Connection, gap: float) -> None:
+def _postpone(conn: sqlite3.Connection) -> None:
     """Postpone the next check after a failure; short, growing waits until a first dataset loads."""
+    gap = _CHECK_GAP
     if _meta(conn, 'modified') is None:
         last = float(_meta(conn, 'retry_gap') or 0)
         gap = next((step for step in _FIRST_GAPS if step > last), _FIRST_GAPS[-1])
