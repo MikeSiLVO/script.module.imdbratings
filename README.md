@@ -45,7 +45,7 @@ Optional arguments:
 
 | Argument | Behavior |
 |---|---|
-| `abort` | Called during a download. Return `True` to stop it; the previous ratings stay. |
+| `abort` | Called during a download, or while waiting for another add-on's first one. Return `True` to stop; the previous ratings stay. |
 | `on_download` | Called once, before a download begins. |
 
 An exception from either callback is logged and the download goes on.

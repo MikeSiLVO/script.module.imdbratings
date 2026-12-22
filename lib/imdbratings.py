@@ -31,6 +31,7 @@ _WAIT_STEP_MS = 1000
 _SCHEMA = 1
 
 _local = threading.local()
+_loaded = False
 _next_check = 0.0
 _stopped_until = 0.0
 _logged = set()
@@ -70,7 +71,6 @@ def get_rating(imdb_id: Optional[str]) -> Optional[Tuple[float, int]]:
     if conn is None:
         return None
     try:
-        _await_first_load(conn)
         return _stored(conn, title)
     except sqlite3.Error as exc:
         _log_error(f'lookup failed: {exc}')
@@ -147,8 +147,8 @@ def _connect() -> Optional[sqlite3.Connection]:
 
 
 def _open(retry: bool = True) -> sqlite3.Connection:
-    """Open the store once per thread; creates, repairs, seeds next check, raises StoreError."""
-    global _next_check
+    """Open the store once per thread; creates, repairs, seeds update state, raises StoreError."""
+    global _loaded, _next_check
     holder = getattr(_local, 'holder', None)
     if holder is not None:
         return holder.conn
@@ -160,6 +160,7 @@ def _open(retry: bool = True) -> sqlite3.Connection:
         conn.execute('PRAGMA journal_mode = WAL')
         _create(conn)
         if not _next_check:
+            _loaded = _meta(conn, 'modified') is not None
             # once per interpreter, or each new thread waits out a busy store again
             _next_check = _due(conn)
     except sqlite3.Error as exc:
@@ -296,12 +297,17 @@ def _due(conn: sqlite3.Connection) -> float:
 
 def _update(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]] = None,
             on_download: Optional[Callable[[], None]] = None) -> bool:
-    """Update ratings when check is due and lock free, mending damage; True when new data loaded."""
-    global _next_check, _stopped_until
-    _next_check = time.time() + _CHECK_GAP
+    """Update ratings if due and lock free, after any first load; mends damage, True on new data."""
+    global _loaded, _next_check, _stopped_until
+    next_check = time.time() + _CHECK_GAP
+    if _loaded:
+        # other threads use the loaded ratings meanwhile, with none loaded they wait too
+        _next_check = next_check
+    stopped = _stopper(abort)
     try:
-        conn.execute('BEGIN IMMEDIATE')
+        _lock(conn, stopped)
     except sqlite3.Error as exc:
+        _next_check = next_check
         _log(f'update skipped: {exc}')
         _mend(exc)
         return False
@@ -309,9 +315,10 @@ def _update(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]] = None
     try:
         if _due(conn) <= time.time():
             conn.execute("INSERT OR REPLACE INTO meta VALUES ('checked', ?)", (str(time.time()),))
-            loaded = _reload(conn, abort, on_download)
+            loaded = _reload(conn, stopped, on_download)
         conn.execute('COMMIT')
-        _next_check = _due(conn)
+        next_check = _due(conn)
+        _loaded = _meta(conn, 'modified') is not None
     except _Stopped:
         # rollback drops check stamp too, letting other add-ons check now
         _stopped_until = time.time() + _CHECK_GAP
@@ -330,12 +337,36 @@ def _update(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]] = None
         if conn.in_transaction:
             conn.execute('ROLLBACK')
         raise
+    finally:
+        _next_check = next_check
     # else the WAL keeps a second copy of the ratings on disk
     conn.execute('PRAGMA wal_checkpoint(TRUNCATE)')
     return loaded
 
 
-def _reload(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]],
+def _lock(conn: sqlite3.Connection, stopped: Callable[[], bool]) -> None:
+    """Lock store for update; waits out another's first load, raises if busy or stopped."""
+    waiting = False
+    try:
+        if _meta(conn, 'modified') is None:
+            # a longer lock wait would hold up a stop
+            conn.execute(f'PRAGMA busy_timeout = {_WAIT_STEP_MS}')
+        while True:
+            try:
+                conn.execute('BEGIN IMMEDIATE')
+                return
+            except sqlite3.OperationalError as exc:
+                # a loaded store can answer meanwhile, an empty one leaves the rating out
+                if 'locked' not in str(exc) or stopped() or _meta(conn, 'modified') is not None:
+                    raise
+                if not waiting:
+                    _log('waiting for the first load of the dataset', xbmc.LOGINFO)
+                    waiting = True
+    finally:
+        conn.execute(f'PRAGMA busy_timeout = {_BUSY_TIMEOUT * 1000}')
+
+
+def _reload(conn: sqlite3.Connection, stopped: Callable[[], bool],
             on_download: Optional[Callable[[], None]]) -> bool:
     """Reload newer IMDb ratings; True on load, stop or damage raises, else failure sets retry."""
     modified = _remote_modified()
@@ -345,7 +376,6 @@ def _reload(conn: sqlite3.Connection, abort: Optional[Callable[[], bool]],
     if not _newer(modified, _meta(conn, 'modified')):
         return False
 
-    stopped = _stopper(abort)
     if stopped():
         raise _Stopped()
     _log('downloading the ratings dataset', xbmc.LOGINFO)
@@ -471,29 +501,6 @@ def _newer(remote: str, stored: Optional[str]) -> bool:
         return parsedate_to_datetime(remote) > parsedate_to_datetime(stored)
     except (TypeError, ValueError):
         return remote != stored
-
-
-def _await_first_load(conn: sqlite3.Connection) -> None:
-    """Wait while the store is empty and locked by another add-on's load; ends when Kodi stops."""
-    waiting = False
-    try:
-        # a longer lock wait would hold up Kodi's shutdown
-        conn.execute(f'PRAGMA busy_timeout = {_WAIT_STEP_MS}')
-        while not _monitor.abortRequested():
-            try:
-                if _meta(conn, 'modified') is not None:
-                    return
-                conn.execute('BEGIN IMMEDIATE')
-                conn.execute('ROLLBACK')
-                return
-            except sqlite3.OperationalError as exc:
-                if 'locked' not in str(exc):
-                    raise
-                if not waiting:
-                    _log('waiting for the first load of the dataset', xbmc.LOGINFO)
-                    waiting = True
-    finally:
-        conn.execute(f'PRAGMA busy_timeout = {_BUSY_TIMEOUT * 1000}')
 
 
 def _stopper(abort: Optional[Callable[[], bool]]) -> Callable[[], bool]:
