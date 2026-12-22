@@ -156,7 +156,7 @@ def _open(retry: bool = True) -> sqlite3.Connection:
     conn = None
     try:
         conn = sqlite3.connect(path, timeout=_BUSY_TIMEOUT, isolation_level=None)
-        conn.execute('PRAGMA journal_mode = WAL')
+        _use_wal(conn)
         _create(conn)
         if not _next_check:
             _loaded = _meta(conn, 'modified') is not None
@@ -249,6 +249,20 @@ def _discard(inode: Optional[int]) -> bool:
             _log_error(f'cannot replace the unreadable store: {exc}')
             return False
     return True
+
+
+def _use_wal(conn: sqlite3.Connection) -> None:
+    """Use WAL mode, retrying a locked store; raises on timeout, Kodi shutdown or other error."""
+    deadline = time.monotonic() + _BUSY_TIMEOUT
+    while True:
+        try:
+            conn.execute('PRAGMA journal_mode = WAL')
+            return
+        except sqlite3.OperationalError as exc:
+            # SQLite skips its lock wait when two connections switch a new file at once
+            busy = 'locked' in str(exc) and time.monotonic() < deadline
+            if not busy or _monitor.waitForAbort(0.05):
+                raise
 
 
 def _create(conn: sqlite3.Connection) -> None:
