@@ -20,7 +20,7 @@ _HEADERS = {'User-Agent': _ADDON_ID, 'Accept-Encoding': 'identity'}
 _CHECK_GAP = 15 * 60
 _RETRY_GAP = 6 * 3600
 _STOP_CHECK_LINES = 10000
-_BUSY_TIMEOUT = 5  # seconds a connection waits for another's write lock
+_BUSY_TIMEOUT = 5
 _WAIT_STEP_MS = 1000
 _SCHEMA = 1
 
@@ -51,27 +51,20 @@ class _Holder:
         self.conn.close()
 
 
-def get_rating(imdb_id: Optional[str],
-               abort: Optional[Callable[[], bool]] = None) -> Optional[Tuple[float, int]]:
-    """Get the rating and vote count of an IMDb title, updating the store first when it is due.
-
-    Until a first dataset is loaded, waits while another add-on loads it, rather than answer None
-    for want of one. Kodi shutting down, or abort() returning True, ends the wait and a download.
-    """
+def get_rating(imdb_id: Optional[str]) -> Optional[Tuple[float, int]]:
+    """Get an IMDb title's rating and vote count, after a due update or another's first load."""
     title = _title_number(imdb_id)
     if title is None:
         return None
-    stopped = _stopper(abort)
     conn = _connect()
     if conn is not None and time.time() >= _next_check:
-        _update(conn, abort)
+        _update(conn)
         # an update that repaired a damaged store dropped the connection
         conn = _connect()
-    if conn is not None:
-        _await_first_load(conn, stopped)
     if conn is None:
         return None
     try:
+        _await_first_load(conn)
         return _stored(conn, title)
     except sqlite3.Error as exc:
         _log_error(f'lookup failed: {exc}')
@@ -423,43 +416,31 @@ def _newer(remote: str, stored: Optional[str]) -> bool:
         return remote != stored
 
 
-def _await_first_load(conn: sqlite3.Connection, stopped: Callable[[], bool]) -> None:
-    """Wait while another add-on holds the store to make the first load of the dataset.
-
-    Returns at once when a dataset is loaded, when nothing holds the store, so no load is being
-    made, when the store fails, or when a stop is asked for.
-    """
+def _await_first_load(conn: sqlite3.Connection) -> None:
+    """Wait while the store is empty and locked by another add-on's load; ends when Kodi stops."""
     waiting = False
     try:
-        # a second at a time, so that a stop is seen within one
+        # a longer lock wait would hold up Kodi's shutdown
         conn.execute(f'PRAGMA busy_timeout = {_WAIT_STEP_MS}')
-        while not stopped():
+        while not _monitor.abortRequested():
             try:
                 if _meta(conn, 'modified') is not None:
                     return
-                # a load holds the write lock: this waits out the busy timeout
                 conn.execute('BEGIN IMMEDIATE')
+                conn.execute('ROLLBACK')
+                return
             except sqlite3.OperationalError as exc:
-                if 'locked' in str(exc) or 'busy' in str(exc):
-                    if not waiting:
-                        _log('waiting for the first load of the dataset', xbmc.LOGINFO)
-                        waiting = True
-                    continue
-                _log_error(f'waiting for the first load failed: {exc}')
-                return
-            except sqlite3.Error as exc:
-                _log_error(f'waiting for the first load failed: {exc}')
-                _mend(exc)
-                return
-            conn.execute('ROLLBACK')
-            return
+                if 'locked' not in str(exc):
+                    raise
+                if not waiting:
+                    _log('waiting for the first load of the dataset', xbmc.LOGINFO)
+                    waiting = True
     finally:
         conn.execute(f'PRAGMA busy_timeout = {_BUSY_TIMEOUT * 1000}')
 
 
 def _stopper(abort: Optional[Callable[[], bool]]) -> Callable[[], bool]:
-    """A check for a stop: Kodi shutting down, or abort() returning True. An abort that raises is
-    logged and ignored from then on."""
+    """Stop check, true once Kodi shuts down or the caller aborts; drops a callback that raises."""
     callback = abort
 
     def stopped() -> bool:
